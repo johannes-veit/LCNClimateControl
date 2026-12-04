@@ -141,4 +141,104 @@ trait LCNClimateLockRecovery
             IPS_SemaphoreLeave('LCNC_' . $this->InstanceID);
         }
     }
+
+    /**
+     * Explicit acknowledgement of a historical, safely released direct-cooling
+     * failure. Never removes a lock marker or sends any actuator command.
+     */
+    public function ReconcileHistoricalCoolingBlock(int $target): string
+    {
+        if (!IPS_SemaphoreEnter('LCNC_' . $this->InstanceID, 1000)) {
+            return 'ABBRUCH: Modul beschaeftigt.';
+        }
+        try {
+            if ($this->GetMode() !== self::MODE_HEATING || $this->IsBusy()
+                || $this->GetPendingMode() !== null
+                || $this->GetBuffer('ConfigurationValid') !== '1'
+                || $this->GetPendingCoolingRequests() !== []
+                || $this->M11ProbeActive() || $this->CoolingCommissionActive()) {
+                return 'ABBRUCH: Nur im ruhenden HEIZBETRIEB ohne Tests/Auftraege.';
+            }
+            $room = $this->FindRoomByTarget($target);
+            if ($room === null) {
+                return 'ABBRUCH: Raum nicht konfiguriert.';
+            }
+            $entry = $this->ReadJsonAttribute('CoolingFallbackReasons')[(string) $target] ?? null;
+            if (!is_array($entry)) {
+                return 'Keine historische Rueckfallblockade fuer diesen Raum vorhanden.';
+            }
+            if (($entry['kind'] ?? '') !== 'blocked'
+                || ($entry['reason'] ?? '') !== 'Rueckfall auf alte TS-Kuehlsteuerung deaktiviert'
+                || (int) ($entry['time'] ?? 0) <= 0) {
+                return 'ABBRUCH: Andere oder nicht eindeutig datierte Blockade; manuell pruefen.';
+            }
+            // Fail closed on malformed internal storage as well as any lock marker.
+            foreach (['DirectCoolingLocks', 'DirectCoolingLockMappings',
+                'DirectCoolingReleaseAttempts', 'CoolingStates'] as $name) {
+                $data = json_decode($this->ReadAttributeString($name), true, 512, JSON_THROW_ON_ERROR);
+                if (!is_array($data)) {
+                    return 'ABBRUCH: Ungueltiger interner Zustand: ' . $name;
+                }
+                if ($name !== 'CoolingStates' && array_key_exists((string) $target, $data)) {
+                    return 'ABBRUCH: Interne Sperr-/Entsperrvormerkung vorhanden: ' . $name;
+                }
+                if ($name === 'CoolingStates' && !empty($data[(string) $target])) {
+                    return 'ABBRUCH: Kuehlzustand nicht AUS.';
+                }
+            }
+            if ($this->GetStoredCoolingState($target)
+                || (bool) $this->GetValue($this->CoolIdent($target))
+                || !$this->CoolingCommissionVerified($room)
+                || !$this->CoolingCommissionRelayRoomVerified($room)) {
+                return 'ABBRUCH: Kuehlzustand oder Abnahmetests nicht bestaetigt.';
+            }
+            $map = $this->DirectCoolingMapping($target);
+            if (!is_array($map) || (int) ($map['RegulatorIndex'] ?? -1) !== 2
+                || ($map['LockFeedbackIsLocked'] ?? null) !== true
+                || ($map['OpenRelayOn'] ?? null) !== true
+                || !$this->IsOperationalLCNModule((int) ($map['RelayModule'] ?? 0))
+                || !$this->IsOperationalLCNModule((int) ($room['SendModule'] ?? 0))) {
+                return 'ABBRUCH: LCN-Zuordnung/NC-Polaritaet nicht bestaetigt.';
+            }
+            $lock = (int) ($map['UnlockedVariable'] ?? 0);
+            $relay = (int) ($map['RelayStatusVariable'] ?? 0);
+            $times = [];
+            foreach ([$target, $lock, $relay] as $id) {
+                if ($id <= 0 || !IPS_VariableExists($id)) {
+                    return 'ABBRUCH: Rueckmeldung fehlt.';
+                }
+                $v = IPS_GetVariable($id);
+                $t = (int) ($v['VariableUpdated'] ?? 0);
+                if ((int) ($v['VariableType'] ?? -1) !== ($id === $target ? VARIABLETYPE_FLOAT : VARIABLETYPE_BOOLEAN)
+                    || $t < (int) $entry['time'] || !$this->CoolingCommissionFresh($id)) {
+                    return 'ABBRUCH: Rueckmeldung veraltet oder falscher Typ #' . $id;
+                }
+                $times[] = $t;
+            }
+            if (count(array_unique([$target, $lock, $relay])) !== 3
+                || max($times) - min($times) > 120
+                || IPS_GetParent($lock) !== IPS_GetParent($target)
+                || (IPS_GetObject($lock)['ObjectIdent'] ?? '') !== 'S1TargetLock'
+                || (bool) GetValue($lock)) {
+                return 'ABBRUCH: S1-Freigabe nicht eindeutig aktuell.';
+            }
+            $actual = $this->ReadTarget($target);
+            if ($actual === null || !is_finite($actual) || $actual < 10 || $actual > 35) {
+                return 'ABBRUCH: S1-Sollwert unplausibel.';
+            }
+            // An energized NC heating valve is normal here. Never change it.
+            $this->DirectCoolingFallbackSet($target, '');
+            if ($this->GetRoomError($target) === 'Kuehlraum blockiert nach Direkt-Fehler; kein A7/A8-Rueckfall.') {
+                $this->ClearRoomError($target);
+            }
+            $this->RefreshRuntimeStatus();
+            $this->UpdateChatGPTDiagnostic();
+            $this->PushVisualizationState();
+            return $room['Name'] . ': historische Rueckfallblockade quittiert. Keine LCN-Befehle, keine Kuehlfreigabe. Ursprungsfehler nicht rekonstruiert.';
+        } catch (Throwable $e) {
+            return 'FEHLER: ' . $e->getMessage() . '; Diagnose erneut pruefen.';
+        } finally {
+            IPS_SemaphoreLeave('LCNC_' . $this->InstanceID);
+        }
+    }
 }
