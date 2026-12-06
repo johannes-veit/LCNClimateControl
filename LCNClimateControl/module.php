@@ -12,6 +12,7 @@ require_once __DIR__ . '/CoolingCommission.php';
 require_once __DIR__ . '/ThermalLearning.php';
 require_once __DIR__ . '/DewPointGuard.php';
 require_once __DIR__ . '/ModeSwitch.php';
+require_once __DIR__ . '/RoomConfigurationRecovery.php';
 
 /**
  * LCN Heizung / Kühlung für IP-Symcon 9
@@ -40,6 +41,7 @@ class LCNClimateControl extends IPSModuleStrict
     use LCNClimateThermalLearning;
     use LCNClimateDewPointGuard;
     use LCNClimateModeSwitch;
+    use LCNClimateRoomConfigurationRecovery;
 
     private const STATUS_ACTIVE = 102;
     private const STATUS_INACTIVE = 104;
@@ -173,6 +175,7 @@ class LCNClimateControl extends IPSModuleStrict
         $this->RegisterTimer('Worker', 0, 'LCNC_Worker($_IPS[\'TARGET\']);');
         $this->RegisterTimer('DirectCoolingGuard', 0, 'LCNC_DirectCoolingWatchdog($_IPS[\'TARGET\']);');
         $this->RegisterTimer('ChatGPTDiagnosticTimer', 0, 'LCNC_UpdateChatGPTDiagnostic($_IPS[\'TARGET\']);');
+        $this->RegisterTimer('S1ConfigRecovery', 0, 'LCNC_RecoverS1RoomConfiguration($_IPS[\'TARGET\']);');
         $this->RegisterTimer('M11ProbeTimer', 0, 'LCNC_M11ProbeWorker($_IPS[\'TARGET\']);');
         $this->RegisterTimer('CoolingCommissionTimer', 0, 'LCNC_CoolingCommissionWorker($_IPS[\'TARGET\']);');
         $this->RegisterTimer('ThermalLearningTimer', 0, 'LCNC_ThermalLearningTick($_IPS[\'TARGET\']);');
@@ -230,6 +233,7 @@ class LCNClimateControl extends IPSModuleStrict
         $this->SetTimerInterval('Worker', 0);
         $this->SetTimerInterval('DirectCoolingGuard', $this->UsesDirectCooling() ? 15000 : 0);
         $this->SetTimerInterval('ChatGPTDiagnosticTimer', 60000);
+        $this->SetTimerInterval('S1ConfigRecovery', 0);
         // Re-read edited limits immediately; no old 15-minute pause or
         // temperature observation survives a module configuration change.
         $this->DewPointEfficiencyReset();
@@ -380,51 +384,7 @@ class LCNClimateControl extends IPSModuleStrict
             $seenRoutes[$routeKey] = $room['Name'];
             $runtimeRooms[] = $room;
 
-            $targetID = $room['TargetVariable'];
-            $tempID = $room['TemperatureVariable'];
-            $sendModule = $room['SendModule'];
-
-            $this->RegisterReferenceSafe($sendModule);
-            $this->RegisterReferenceSafe($targetID);
-            if ($tempID > 0) {
-                $this->RegisterReferenceSafe($tempID);
-            }
-
-            $this->RegisterMessage($targetID, self::MSG_VARIABLE_UPDATE);
-            $this->AppendRegisteredMessage($targetID);
-
-            if ($tempID > 0) {
-                $this->RegisterMessage($tempID, self::MSG_VARIABLE_UPDATE);
-                $this->AppendRegisteredMessage($tempID);
-            }
-
-            $heatIdent = $this->HeatIdent($targetID);
-            $coolIdent = $this->CoolIdent($targetID);
-
-            $heatProfile = $this->IsOGSleepingRoom($room)
-                ? self::PROFILE_HEAT_OG_SLEEP : self::PROFILE_HEAT;
-            $this->MaintainVariable($heatIdent, $room['Name'] . ' – Soll', VARIABLETYPE_FLOAT, $heatProfile, $position + 1, true);
-            $this->EnableAction($heatIdent);
-
-            $this->MaintainVariable($coolIdent, $room['Name'] . ' – Kühlung', VARIABLETYPE_BOOLEAN, self::PROFILE_COOL, $position + 1, true);
-            $this->EnableAction($coolIdent);
-
-            if ($tempID > 0) {
-                $this->EnsureLink($this->TempLinkIdent($targetID), $room['Name'] . ' – Ist', $tempID, $position);
-            } else {
-                $this->RemoveObjectByIdent($this->TempLinkIdent($targetID));
-            }
-
-            $currentTarget = $this->ReadTarget($targetID);
-            if ($currentTarget !== null && $this->GetMode() === self::MODE_HEATING
-                && $this->DirectCoolingLockState((int) $targetID) === '') {
-                $this->SetValueIfChanged($heatIdent, $currentTarget);
-                $this->StoreLastHeatingTarget($targetID, $currentTarget);
-            }
-
-            $coolingState = $this->GetStoredCoolingState($targetID);
-            $this->SetValueIfChanged($coolIdent, $coolingState);
-
+            $this->RegisterRuntimeRoom($room, $position);
             $position += 10;
         }
 
@@ -434,6 +394,7 @@ class LCNClimateControl extends IPSModuleStrict
         // entschieden, ob neue Rueckmeldungen fuer diesen Raum reichen.
         // Bereits gesperrte Regler bleiben dagegen als harter Schutz erhalten.
         $this->SetBuffer('ConfigurationValid', $valid ? '1' : '0');
+        $this->SetTimerInterval('S1ConfigRecovery', $this->HasOnlyS1ConfigurationErrors() ? 60000 : 0);
 
         $runtimeTargets = [];
         foreach ($runtimeRooms as $runtimeRoom) {
@@ -476,6 +437,54 @@ class LCNClimateControl extends IPSModuleStrict
             IPS_SemaphoreLeave($applyLock);
         }
 
+    }
+
+    private function RegisterRuntimeRoom(array $room, int $position): void
+    {
+        $targetID = $room['TargetVariable'];
+        $tempID = $room['TemperatureVariable'];
+        $sendModule = $room['SendModule'];
+
+        $this->RegisterReferenceSafe($sendModule);
+        $this->RegisterReferenceSafe($targetID);
+        if ($tempID > 0) {
+            $this->RegisterReferenceSafe($tempID);
+        }
+
+        $this->RegisterMessage($targetID, self::MSG_VARIABLE_UPDATE);
+        $this->AppendRegisteredMessage($targetID);
+
+        if ($tempID > 0) {
+            $this->RegisterMessage($tempID, self::MSG_VARIABLE_UPDATE);
+            $this->AppendRegisteredMessage($tempID);
+        }
+
+        $heatIdent = $this->HeatIdent($targetID);
+        $coolIdent = $this->CoolIdent($targetID);
+
+        $heatProfile = $this->IsOGSleepingRoom($room)
+            ? self::PROFILE_HEAT_OG_SLEEP : self::PROFILE_HEAT;
+        $this->MaintainVariable($heatIdent, $room['Name'] . ' – Soll', VARIABLETYPE_FLOAT, $heatProfile, $position + 1, true);
+        $this->EnableAction($heatIdent);
+
+        $this->MaintainVariable($coolIdent, $room['Name'] . ' – Kühlung', VARIABLETYPE_BOOLEAN, self::PROFILE_COOL, $position + 1, true);
+        $this->EnableAction($coolIdent);
+
+        if ($tempID > 0) {
+            $this->EnsureLink($this->TempLinkIdent($targetID), $room['Name'] . ' – Ist', $tempID, $position);
+        } else {
+            $this->RemoveObjectByIdent($this->TempLinkIdent($targetID));
+        }
+
+        $currentTarget = $this->ReadTarget($targetID);
+        if ($currentTarget !== null && $this->GetMode() === self::MODE_HEATING
+            && $this->DirectCoolingLockState((int) $targetID) === '') {
+            $this->SetValueIfChanged($heatIdent, $currentTarget);
+            $this->StoreLastHeatingTarget($targetID, $currentTarget);
+        }
+
+        $coolingState = $this->GetStoredCoolingState($targetID);
+        $this->SetValueIfChanged($coolIdent, $coolingState);
     }
 
     public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
@@ -1749,35 +1758,10 @@ class LCNClimateControl extends IPSModuleStrict
                     $connectionID, $sendModule
                 ));
             }
-            // On some live Symcon 9/LCN configurations IPS_GetConfiguration()
-            // temporarily returns false. Read the documented native property
-            // directly first. A confirmed false always remains a hard block.
-            // Only a missing/unreadable property can fall back to JSON.
-            $s1Enabled = null;
-            if (function_exists('IPS_GetProperty')) {
-                try {
-                    $property = IPS_GetProperty($targetParent, 'S1TargetEnabled');
-                    if (is_bool($property)) {
-                        $s1Enabled = $property;
-                    }
-                } catch (Throwable $propertyError) {
-                    $this->SendDebug('S1ConfigProperty', 'LCN-Value #' . $targetParent
-                        . ': ' . $propertyError->getMessage(), 0);
-                }
-            }
-            if ($s1Enabled === null) {
-                $rawConfiguration = IPS_GetConfiguration($targetParent);
-                if (is_string($rawConfiguration) && $rawConfiguration !== '') {
-                    $cfg = json_decode($rawConfiguration, true);
-                    if (is_array($cfg) && array_key_exists('S1TargetEnabled', $cfg)
-                        && is_bool($cfg['S1TargetEnabled'])) {
-                        $s1Enabled = $cfg['S1TargetEnabled'];
-                    }
-                }
-            }
+            $s1Enabled = $this->ReadVerifiedS1Enabled($targetParent);
             if ($s1Enabled === null) {
                 return $fail('LCN-Value-Instanz #' . $targetParent
-                    . ': S1TargetEnabled nicht auslesbar (Property/JSON); keine Freigabe.');
+                    . ': S1TargetEnabled nicht eindeutig auslesbar (Property/JSON); keine Freigabe.');
             }
             if ($s1Enabled === false) {
                 return $fail('LCN-Value-Instanz #' . $targetParent

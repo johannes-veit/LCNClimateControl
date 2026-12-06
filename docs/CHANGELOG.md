@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.28 (06.12.2026) – S1-Konfigurationspruefung und automatische Raumwiederaufnahme
+- Native Property und JSON auf Widerspruch pruefen; bei negativem/unklarem Erstwert zwei weitere lokale Abfragen. Dauerhaft deaktivierte oder widerspruechliche S1-Konfiguration bleibt gesperrt.
+- Ausschliesslich S1-Konfigurationsfehler im ruhenden Heizbetrieb alle 60 Sekunden erneut pruefen. Erst nach vollstaendiger gueltiger, eindeutiger Raumzuordnung fehlende Raumregistrierungen ergaenzen; keine LCN-Telegramme, kein ApplyChanges, kein Neustart, keine Kuehlfreigabe.
+- Keine Aenderung an gespeicherten Blockaden, Freigaben, Sicherheitsgrenzen oder Kuehl-Abnahmen. Keine Wiederaufnahme bei laufendem Auftrag, Kuehlung, Tests, Sperrmarkern oder ungespeicherten Einstellungen.
+- Regression: widerspruechliche/temporare S1-Werte, dauerhaft deaktivierte S1-Funktion, sechs fehlende Raeume, doppelte Route und Sicherheitsblockaden.
+
 ## 0.5.26 (31.10.2026) – Absicherung nativer LCN-Konfigurationsabfragen
 - Vollstaendige statische Durchsicht aller zentralen Steuerungsbausteine: Heizen/Kuehlen, S1/Relais, Taupunktwaechter, Betriebsarten-Shelly, SMART-FBH und HTML-Visualisierung.
 - Verbliebene IPS_GetConfiguration(false)-Fehlerpfade behoben: automatische LCN-Modul- und Relais-Unit-Zuordnung, native Einzelrelais-Schaltpruefung und passive R1/S1-Schnittstellen-Diagnose.
